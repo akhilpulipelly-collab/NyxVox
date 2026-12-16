@@ -1,49 +1,80 @@
-# NyxVox starter
+# NyxVox – Voice Detection System
 
-## Requirements
+NyxVox is a web-based voice detection project designed to classify audio recordings as genuine human speech or fake/synthetic speech.
+
+## Technologies Used
+
+- **Frontend:** React, Vite, CSS
+- **Backend:** Python, FastAPI
+- **Machine Learning:** Scikit-learn, Librosa
+- **Audio Processing:** MFCC and spectral features
+
+## Project Requirements
+
 - Python 3.10 or 3.11 recommended
 - Node.js 18+ (or newer LTS)
+- npm
 - A microphone for browser recording
 
-## Start the backend (terminal 1)
+## Start the Backend
+
+Open a terminal in the project directory:
+
 ```bash
-cd nyxvox/backend
-python -m venv .venv
-# Windows PowerShell:
-.venv\\Scripts\\Activate.ps1
-# macOS/Linux:
-source .venv/bin/activate
+cd backend
+python -m venv venv
+```
+
+Activate the virtual environment in Windows PowerShell:
+
+```powershell
+venv\Scripts\Activate.ps1
+```
+
+Install dependencies:
+
+```bash
 pip install -r requirements.txt
+```
+
+Start the backend:
+
+```bash
 uvicorn main:app --reload
 ```
-Backend runs at http://localhost:8000. API docs: http://localhost:8000/docs
 
-## Start the frontend (terminal 2)
+Backend: http://localhost:8000
+
+API documentation: http://localhost:8000/docs
+
+## Start the Frontend
+
+Open another terminal:
+
 ```bash
-cd nyxvox/frontend
+cd frontend
 npm install
 npm run dev
 ```
-Open the local URL printed by Vite, normally http://localhost:5173.
 
-## Dataset ZIP format
-The ZIP must contain:
-```text
-dataset.zip
-├── real/
-│   ├── human_001.wav
-│   └── human_002.wav
-└── fake/
-    ├── synthetic_001.wav
-    └── synthetic_002.wav
-```
-At least two readable WAV, FLAC or OGG files per class are required. The backend extracts MFCC and spectral summary features and trains a Random Forest baseline with a held-out split.
+Open the local URL printed by Vite, normally:
 
-## Important limitations
-- This is a learning/research MVP, not a validated forensic detector.
-- Do not use its output for identity verification, financial decisions, or other high-stakes decisions.
-- A random train/test split can overestimate performance when samples from the same speaker or source appear in both sets. For serious evaluation, split by speaker/source and test on an independent dataset.
-- The model is only as good as its labelled training data. Use balanced, diverse samples from different speakers, devices, codecs and synthesis systems.
-- Browser recording is converted to WAV before upload. If your browser cannot decode its MediaRecorder format, try Chrome or Edge.
-- The first version accepts WAV, FLAC and OGG uploads for analysis.
-- The "default dataset" feature is not pre-populated with audio in this starter. Add legally usable labelled sample recordings to the same real/fake folder structure and package them as a demo ZIP. Do not label generated placeholder audio as genuine human speech.
+http://localhost:5173
+
+## Dataset Information
+
+The project uses audio datasets containing genuine and spoofed recordings for training and evaluation.
+
+Downloaded datasets and trained model files are excluded from GitHub using `.gitignore` because of their size.
+
+## Important Limitations
+
+- This is a learning and research project, not a validated forensic detector.
+- Predictions should not be used for high-stakes decisions.
+- Performance on one dataset does not guarantee performance on other datasets.
+- Independent evaluation is important to measure generalization to unseen speakers and synthesis systems.
+- The quality and diversity of training data affect model performance.
+
+## Project Status
+
+NyxVox is under active development. Machine learning experiments, model evaluation, and frontend/backend improvements are ongoing.
