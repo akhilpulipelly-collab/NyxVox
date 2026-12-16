@@ -9,6 +9,7 @@ backend/demo_dataset/
 backend/training_dataset_v2/
 backend/mlaad_dataset/
 backend/training_dataset/
+backend/combined_model.joblib
 
 # Trained model
 backend/model.joblib
