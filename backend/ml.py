@@ -1,12 +1,16 @@
 
 from pathlib import Path
 import json
+
 import numpy as np
 import librosa
 import joblib
 
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import (
+    GroupShuffleSplit,
+    train_test_split
+)
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
@@ -15,17 +19,22 @@ from sklearn.metrics import (
     confusion_matrix
 )
 
-# Paths
+
+# --------------------------------
+# 1. Paths and settings
+# --------------------------------
+
 BASE_DIR = Path(__file__).resolve().parent
+
 DATASET_DIR = BASE_DIR / "training_dataset_v2"
-MANIFEST_PATH = DATASET_DIR / "manifest.json"
 MODEL_PATH = BASE_DIR / "model.joblib"
 
 SR = 16000
+ALLOWED_AUDIO = {".wav", ".flac", ".ogg"}
 
 
 # --------------------------------
-# 1. Extract audio features
+# 2. Extract audio features
 # --------------------------------
 
 def extract_features(path: str) -> np.ndarray:
@@ -70,7 +79,179 @@ def extract_features(path: str) -> np.ndarray:
 
 
 # --------------------------------
-# 2. Train model
+# 3. Load dataset
+# --------------------------------
+
+def load_dataset(base: Path):
+
+    manifest_path = base / "manifest.json"
+
+    samples = []
+    labels = []
+    groups = []
+
+    # Research dataset: manifest.json is available
+    if manifest_path.exists():
+
+        print("Dataset format: manifest.json")
+        print("Using speaker-independent splitting.")
+
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            records = json.load(f)
+
+        for record in records:
+
+            filename = record["filename"]
+            label = str(record["label"]).lower()
+            speaker = record.get("speaker_id")
+
+            if label not in {"real", "fake"}:
+                print("Skipping invalid label:", label)
+                continue
+
+            if not speaker:
+                raise ValueError(
+                    "A manifest record is missing speaker_id. "
+                    "Speaker-independent splitting cannot be guaranteed."
+                )
+
+            audio_path = base / label / filename
+
+            if not audio_path.exists():
+                print("Missing file:", audio_path)
+                continue
+
+            try:
+                features = extract_features(str(audio_path))
+
+                samples.append(features)
+                labels.append(label)
+                groups.append(str(speaker))
+
+            except Exception as e:
+                print("Skipping:", filename, "-", e)
+
+        split_method = "speaker_independent"
+
+    # User-uploaded dataset: real/ and fake/ folders
+    else:
+
+        print("Dataset format: real/ and fake/ folders")
+        print("Using stratified splitting.")
+
+        for label in ("real", "fake"):
+
+            folder = base / label
+
+            if not folder.is_dir():
+                raise FileNotFoundError(
+                    f"Required folder not found: {folder}"
+                )
+
+            audio_files = sorted(
+                file for file in folder.rglob("*")
+                if file.is_file()
+                and file.suffix.lower() in ALLOWED_AUDIO
+            )
+
+            print(f"{label.upper()} recordings found:", len(audio_files))
+
+            for audio_path in audio_files:
+
+                try:
+                    features = extract_features(str(audio_path))
+
+                    samples.append(features)
+                    labels.append(label)
+
+                except Exception as e:
+                    print("Skipping:", audio_path.name, "-", e)
+
+        split_method = "stratified"
+
+    if not samples:
+        raise ValueError("No valid audio recordings were found.")
+
+    if set(labels) != {"real", "fake"}:
+        raise ValueError(
+            "Both real and fake recordings are required. "
+            "Check your dataset folders and audio files."
+        )
+
+    X = np.vstack(samples)
+    y = np.asarray(labels)
+
+    if split_method == "speaker_independent":
+        groups = np.asarray(groups)
+
+    return X, y, groups, split_method
+
+
+# --------------------------------
+# 4. Create train/test split
+# --------------------------------
+
+def create_split(X, y, groups, split_method):
+
+    if split_method == "speaker_independent":
+
+        splitter = GroupShuffleSplit(
+            n_splits=100,
+            test_size=0.20,
+            random_state=42
+        )
+
+        selected_split = None
+
+        for train_idx, test_idx in splitter.split(X, y, groups):
+
+            if (
+                len(np.unique(y[train_idx])) == 2
+                and len(np.unique(y[test_idx])) == 2
+            ):
+                selected_split = (train_idx, test_idx)
+                break
+
+        if selected_split is None:
+            raise ValueError(
+                "Could not find a speaker-independent split "
+                "containing both classes."
+            )
+
+        train_idx, test_idx = selected_split
+
+        train_speakers = set(groups[train_idx])
+        test_speakers = set(groups[test_idx])
+
+        if train_speakers.intersection(test_speakers):
+            raise ValueError("Speaker leakage detected!")
+
+        print("\nTRAINING SPEAKERS:", len(train_speakers))
+        print("TESTING SPEAKERS:", len(test_speakers))
+        print("OVERLAPPING SPEAKERS:", train_speakers & test_speakers)
+
+    else:
+
+        indices = np.arange(len(y))
+
+        train_idx, test_idx = train_test_split(
+            indices,
+            test_size=0.20,
+            random_state=42,
+            stratify=y
+        )
+
+        print(
+            "\nNote: Speaker independence cannot be verified "
+            "for this uploaded dataset because speaker IDs "
+            "were not provided."
+        )
+
+    return train_idx, test_idx
+
+
+# --------------------------------
+# 5. Train and evaluate model
 # --------------------------------
 
 def train_from_folders(dataset_dir=None):
@@ -79,81 +260,24 @@ def train_from_folders(dataset_dir=None):
         dataset_dir = DATASET_DIR
 
     base = Path(dataset_dir)
-    manifest_path = base / "manifest.json"
 
-    if not manifest_path.exists():
-        raise FileNotFoundError("manifest.json not found.")
-
-    with open(manifest_path, "r") as f:
-        records = json.load(f)
-
-    samples = []
-    labels = []
-    groups = []
-
-    print("Extracting audio features...")
-
-    for record in records:
-
-        filename = record["filename"]
-        label = record["label"]
-        speaker = record["speaker_id"]
-
-        audio_path = base / label / filename
-
-        if not audio_path.exists():
-            print("Missing file:", audio_path)
-            continue
-
-        try:
-            features = extract_features(str(audio_path))
-
-            samples.append(features)
-            labels.append(label)
-            groups.append(speaker)
-
-        except Exception as e:
-            print("Skipping:", filename, "-", e)
-
-    if len(set(labels)) < 2:
-        raise ValueError("Both genuine and fake recordings are required.")
-
-    X = np.vstack(samples)
-    y = np.asarray(labels)
-    speakers = np.asarray(groups)
-
-    print("\nFEATURE EXTRACTION COMPLETED")
-
-    print("Total recordings:", len(y))
-    print("Total speakers:", len(set(speakers)))
-
-    # --------------------------------
-    # 3. Speaker-independent splitting
-    # --------------------------------
-
-    splitter = GroupShuffleSplit(
-        n_splits=100,
-        test_size=0.20,
-        random_state=42
-    )
-
-    selected_split = None
-
-    for train_idx, test_idx in splitter.split(X, y, speakers):
-
-        y_train = y[train_idx]
-        y_test = y[test_idx]
-
-        if len(np.unique(y_train)) == 2 and len(np.unique(y_test)) == 2:
-            selected_split = (train_idx, test_idx)
-            break
-
-    if selected_split is None:
-        raise ValueError(
-            "Could not find a speaker-independent split containing both classes."
+    if not base.is_dir():
+        raise FileNotFoundError(
+            f"Dataset directory not found: {base}"
         )
 
-    train_idx, test_idx = selected_split
+    print("\nExtracting audio features...")
+
+    X, y, groups, split_method = load_dataset(base)
+
+    print("\nFEATURE EXTRACTION COMPLETED")
+    print("Total recordings:", len(y))
+    print("Real recordings:", int(np.sum(y == "real")))
+    print("Fake recordings:", int(np.sum(y == "fake")))
+
+    train_idx, test_idx = create_split(
+        X, y, groups, split_method
+    )
 
     X_train = X[train_idx]
     X_test = X[test_idx]
@@ -161,24 +285,10 @@ def train_from_folders(dataset_dir=None):
     y_train = y[train_idx]
     y_test = y[test_idx]
 
-    train_speakers = set(speakers[train_idx])
-    test_speakers = set(speakers[test_idx])
-
-    if train_speakers.intersection(test_speakers):
-        raise ValueError("Speaker leakage detected!")
-
     print("\nTRAINING RECORDINGS:", len(y_train))
     print("TESTING RECORDINGS:", len(y_test))
 
-    print("TRAINING SPEAKERS:", sorted(train_speakers))
-    print("TESTING SPEAKERS:", sorted(test_speakers))
-
-    print("OVERLAPPING SPEAKERS:", train_speakers & test_speakers)
-
-    # --------------------------------
-    # 4. Train Random Forest
-    # --------------------------------
-
+    # Train Random Forest
     print("\nTraining Random Forest model...")
 
     model = RandomForestClassifier(
@@ -190,10 +300,7 @@ def train_from_folders(dataset_dir=None):
 
     model.fit(X_train, y_train)
 
-    # --------------------------------
-    # 5. Evaluate model
-    # --------------------------------
-
+    # Evaluate
     predictions = model.predict(X_test)
 
     accuracy = accuracy_score(y_test, predictions)
@@ -226,7 +333,6 @@ def train_from_folders(dataset_dir=None):
     ).tolist()
 
     print("\n========== MODEL RESULTS ==========")
-
     print("Accuracy:", round(accuracy * 100, 2), "%")
     print("Precision:", round(precision * 100, 2), "%")
     print("Recall:", round(recall * 100, 2), "%")
@@ -235,35 +341,41 @@ def train_from_folders(dataset_dir=None):
     print("\nConfusion Matrix:")
     print(cm)
 
-    # --------------------------------
-    # 6. Save model
-    # --------------------------------
-
+    # Save model
     joblib.dump(model, MODEL_PATH)
 
-    print("\nModel saved successfully!")
+    print("\nModel saved successfully:", MODEL_PATH)
+
+    if split_method == "speaker_independent":
+        note = (
+            "Metrics use speaker-independent testing. "
+            "Test speakers are not present in training. "
+            "Results may not generalize to all real-world audio."
+        )
+    else:
+        note = (
+            "Metrics use a stratified random split. "
+            "Speaker independence is not guaranteed because "
+            "speaker IDs were not provided. "
+            "Results may not generalize to all real-world audio."
+        )
 
     return {
         "samples": len(y),
         "train_samples": len(y_train),
         "test_samples": len(y_test),
-        "train_speakers": len(train_speakers),
-        "test_speakers": len(test_speakers),
+        "split_method": split_method,
         "accuracy": round(float(accuracy) * 100, 2),
         "precision": round(float(precision) * 100, 2),
         "recall": round(float(recall) * 100, 2),
         "f1": round(float(f1) * 100, 2),
         "confusion_matrix": cm,
-        "note": (
-            "Metrics are measured using speaker-independent testing. "
-            "The test speakers are not present in training. "
-            "Results may not generalize to all real-world audio."
-        )
+        "note": note
     }
 
 
 # --------------------------------
-# 7. Predict audio
+# 6. Predict audio
 # --------------------------------
 
 def predict_audio(path: str):
@@ -285,16 +397,16 @@ def predict_audio(path: str):
 
     return {
         "prediction": str(classes[index]).upper(),
-        "confidence": round(float(probabilities[index]) * 100, 2),
-
+        "confidence": round(
+            float(probabilities[index]) * 100, 2
+        ),
         "probabilities": {
             str(c): round(float(p) * 100, 2)
             for c, p in zip(classes, probabilities)
         },
-
         "warning": (
             "This is an experimental baseline prediction, "
-            "not forensic proof. Test with independent datasets "
-            "before real-world use."
+            "not forensic proof. Results may not generalize "
+            "to all real-world audio."
         )
     }
