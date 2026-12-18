@@ -341,24 +341,48 @@ def train_from_folders(dataset_dir=None):
     print("\nConfusion Matrix:")
     print(cm)
 
-    # Save model
-    joblib.dump(model, MODEL_PATH)
+    # --------------------------------
+    # Save model safely
+    # --------------------------------
 
-    print("\nModel saved successfully:", MODEL_PATH)
+    TEMP_MODEL_PATH = MODEL_PATH.with_name("model_temp.joblib")
+
+    try:
+        joblib.dump(model, TEMP_MODEL_PATH)
+
+        # Replace existing model only after successful save
+        TEMP_MODEL_PATH.replace(MODEL_PATH)
+
+        print("\nModel saved successfully:", MODEL_PATH)
+
+    finally:
+        if TEMP_MODEL_PATH.exists():
+            TEMP_MODEL_PATH.unlink()
+
+    # --------------------------------
+    # Prepare training notes
+    # --------------------------------
 
     if split_method == "speaker_independent":
+
         note = (
             "Metrics use speaker-independent testing. "
             "Test speakers are not present in training. "
             "Results may not generalize to all real-world audio."
         )
+
     else:
+
         note = (
             "Metrics use a stratified random split. "
             "Speaker independence is not guaranteed because "
             "speaker IDs were not provided. "
             "Results may not generalize to all real-world audio."
         )
+
+    # --------------------------------
+    # Return training metrics
+    # --------------------------------
 
     return {
         "samples": len(y),

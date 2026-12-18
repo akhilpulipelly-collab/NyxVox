@@ -1,22 +1,45 @@
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from zipfile import ZipFile, BadZipFile
-import shutil
-import os
-import json
-
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+import shutil
+import json
+import os
+import uuid
 
 from ml import train_from_folders, predict_audio
 
 
 # --------------------------------
-# 1. Application setup
+# 1. App and paths
 # --------------------------------
 
-app = FastAPI(title="NyxVox API", version="0.1.0")
+BASE_DIR = Path(__file__).resolve().parent
+
+DATA_DIR = BASE_DIR / "data"
+UPLOAD_DIR = DATA_DIR / "uploads"
+DATASET_DIR = DATA_DIR / "active_dataset"
+METRICS_PATH = DATA_DIR / "training_metrics.json"
+
+MODEL_PATH = BASE_DIR / "model.joblib"
+
+MAX_UPLOAD_SIZE = 500 * 1024 * 1024       # 500 MB
+MAX_EXTRACTED_SIZE = 2 * 1024 * 1024 * 1024  # 2 GB
+MAX_ZIP_FILES = 50000
+
+ALLOWED_AUDIO_EXTENSIONS = {".wav", ".flac", ".ogg"}
+
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+app = FastAPI(
+    title="NyxVox API",
+    version="0.1.0"
+)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -31,25 +54,141 @@ app.add_middleware(
 
 
 # --------------------------------
-# 2. Paths and settings
+# 2. Helper functions
 # --------------------------------
 
-BASE_DIR = Path(__file__).resolve().parent
+def save_metrics(metrics):
+    """Save training metrics without leaving a partially written file."""
 
-DATA_DIR = BASE_DIR / "data"
-UPLOAD_DIR = DATA_DIR / "uploads"
-DATASET_DIR = DATA_DIR / "active_dataset"
+    temp_path = METRICS_PATH.with_name("training_metrics_temp.json")
 
-METRICS_PATH = DATA_DIR / "training_metrics.json"
-MODEL_PATH = BASE_DIR / "model.joblib"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(metrics, f, indent=4, default=str)
 
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        temp_path.replace(METRICS_PATH)
 
-ALLOWED_AUDIO = {".wav", ".flac", ".ogg"}
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def find_dataset_folders(extract_dir):
+    """
+    Find real/ and fake/ folders.
+
+    Supports:
+        dataset.zip
+        ├── real/
+        └── fake/
+
+    Also supports:
+        dataset.zip
+        └── dataset/
+            ├── real/
+            └── fake/
+    """
+
+    if (extract_dir / "real").is_dir() and (extract_dir / "fake").is_dir():
+        return extract_dir / "real", extract_dir / "fake"
+
+    for child in extract_dir.iterdir():
+        if child.is_dir():
+            real_dir = child / "real"
+            fake_dir = child / "fake"
+
+            if real_dir.is_dir() and fake_dir.is_dir():
+                return real_dir, fake_dir
+
+    raise ValueError(
+        "ZIP must contain real/ and fake/ folders, "
+        "either at its root or inside one parent folder."
+    )
+
+
+def validate_zip_entry(info):
+    """Reject unsafe ZIP paths and symbolic links."""
+
+    name = info.filename
+
+    if not name or "\\" in name:
+        raise ValueError("ZIP contains an invalid file path.")
+
+    path = PurePosixPath(name)
+
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("ZIP contains an unsafe file path.")
+
+    if path.parts and ":" in path.parts[0]:
+        raise ValueError("ZIP contains an unsafe file path.")
+
+    # Detect symbolic links from Unix ZIP metadata.
+    unix_mode = (info.external_attr >> 16) & 0o170000
+
+    if unix_mode == 0o120000:
+        raise ValueError("ZIP symbolic links are not allowed.")
+
+
+def extract_zip_safely(zip_path, destination):
+    """Validate and extract a ZIP while enforcing size limits."""
+
+    with ZipFile(zip_path, "r") as archive:
+
+        entries = archive.infolist()
+
+        if len(entries) > MAX_ZIP_FILES:
+            raise ValueError("ZIP contains too many files.")
+
+        total_size = 0
+
+        for info in entries:
+            validate_zip_entry(info)
+
+            if info.file_size < 0:
+                raise ValueError("ZIP contains an invalid file size.")
+
+            total_size += info.file_size
+
+            if info.file_size > MAX_EXTRACTED_SIZE:
+                raise ValueError("A file inside the ZIP is too large.")
+
+        if total_size > MAX_EXTRACTED_SIZE:
+            raise ValueError(
+                "Extracted dataset exceeds the 2 GB size limit."
+            )
+
+        bad_file = archive.testzip()
+
+        if bad_file:
+            raise ValueError("ZIP is corrupted.")
+
+        destination.mkdir(parents=True, exist_ok=True)
+
+        for info in entries:
+
+            relative_path = PurePosixPath(info.filename)
+
+            target = destination.joinpath(*relative_path.parts)
+
+            # Final path must remain inside destination.
+            try:
+                target.resolve().relative_to(destination.resolve())
+            except ValueError:
+                raise ValueError("ZIP contains an unsafe file path.")
+
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+
+            with archive.open(info, "r") as source:
+                with open(target, "wb") as output:
+                    shutil.copyfileobj(source, output)
 
 
 # --------------------------------
-# 3. Home and health endpoints
+# 3. Home
 # --------------------------------
 
 @app.get("/")
@@ -57,8 +196,13 @@ def home():
     return {"message": "NyxVox API is running"}
 
 
+# --------------------------------
+# 4. Health check
+# --------------------------------
+
 @app.get("/api/health")
 def health():
+
     return {
         "status": "ok",
         "model_ready": MODEL_PATH.exists()
@@ -66,126 +210,196 @@ def health():
 
 
 # --------------------------------
-# 4. Retrieve saved training metrics
+# 5. Training metrics
 # --------------------------------
 
 @app.get("/api/training-metrics")
 def get_training_metrics():
 
     if not METRICS_PATH.exists():
-        return None
+        return {
+            "available": False,
+            "message": "No training metrics available yet."
+        }
 
     try:
-        with METRICS_PATH.open("r", encoding="utf-8") as file:
-            return json.load(file)
+        with open(METRICS_PATH, "r", encoding="utf-8") as f:
+            metrics = json.load(f)
 
-    except (json.JSONDecodeError, OSError):
+        return {
+            "available": True,
+            "metrics": metrics
+        }
+
+    except (OSError, json.JSONDecodeError):
         raise HTTPException(
-            500,
-            "Could not read saved training metrics."
+            status_code=500,
+            detail="Could not read training metrics."
         )
 
 
 # --------------------------------
-# 5. Train model
+# 6. Upload dataset and train
 # --------------------------------
 
 @app.post("/api/train")
 async def train(file: UploadFile = File(...)):
 
-    if not file.filename.lower().endswith(".zip"):
+    if not file.filename or Path(file.filename).suffix.lower() != ".zip":
         raise HTTPException(
-            400,
-            "Please upload a ZIP dataset."
+            status_code=400,
+            detail="Please upload a ZIP dataset."
         )
 
-    if DATASET_DIR.exists():
-        shutil.rmtree(DATASET_DIR)
+    upload_path = UPLOAD_DIR / f"dataset_{uuid.uuid4().hex}.zip"
 
-    DATASET_DIR.mkdir(parents=True)
+    candidate_dir = DATA_DIR / f"candidate_{uuid.uuid4().hex}"
+    backup_dir = DATA_DIR / f"backup_{uuid.uuid4().hex}"
 
-    zip_path = UPLOAD_DIR / "dataset.zip"
-
-    with zip_path.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
+    dataset_moved = False
+    previous_dataset_backed_up = False
 
     try:
-        with ZipFile(zip_path) as archive:
 
-            # Reject unsafe ZIP paths.
-            for member in archive.namelist():
+        # Save upload in chunks and enforce upload size.
+        uploaded_size = 0
 
-                target = (DATASET_DIR / member).resolve()
+        with open(upload_path, "wb") as destination:
 
-                if (
-                    DATASET_DIR.resolve() not in target.parents
-                    and target != DATASET_DIR.resolve()
-                ):
+            while True:
+                chunk = await file.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                uploaded_size += len(chunk)
+
+                if uploaded_size > MAX_UPLOAD_SIZE:
                     raise HTTPException(
-                        400,
-                        "Invalid ZIP contents."
+                        status_code=413,
+                        detail="ZIP upload exceeds the 500 MB limit."
                     )
 
-            archive.extractall(DATASET_DIR)
+                destination.write(chunk)
 
-    except BadZipFile:
+        if uploaded_size == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded ZIP file is empty."
+            )
+
+        # Extract into a temporary candidate directory.
+        try:
+            extract_zip_safely(upload_path, candidate_dir)
+
+            real_dir, fake_dir = find_dataset_folders(candidate_dir)
+
+            real_files = [
+                p for p in real_dir.rglob("*")
+                if p.is_file()
+                and p.suffix.lower() in ALLOWED_AUDIO_EXTENSIONS
+            ]
+
+            fake_files = [
+                p for p in fake_dir.rglob("*")
+                if p.is_file()
+                and p.suffix.lower() in ALLOWED_AUDIO_EXTENSIONS
+            ]
+
+            if not real_files or not fake_files:
+                raise ValueError(
+                    "Both real/ and fake/ folders must contain "
+                    "at least one supported audio file."
+                )
+
+        except (BadZipFile, OSError, ValueError) as e:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid dataset ZIP: {str(e)}"
+            )
+
+        # Move the old dataset aside only after validation.
+        if DATASET_DIR.exists():
+            DATASET_DIR.replace(backup_dir)
+            previous_dataset_backed_up = True
+
+        # Move the validated candidate into the active location.
+        candidate_dir.replace(DATASET_DIR)
+        dataset_moved = True
+
+        # Locate the real/fake directories in the active dataset.
+        real_dir, fake_dir = find_dataset_folders(DATASET_DIR)
+
+        # Train using the existing ML implementation.
+        metrics = train_from_folders(real_dir, fake_dir)
+
+        # Save metrics after successful training.
+        save_metrics(metrics)
+
+        # Training succeeded. The previous dataset is no longer needed.
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+
+        return {
+            "message": "Model trained successfully!",
+            "metrics": metrics
+        }
+
+    except HTTPException:
+        # Restore the old dataset if it was replaced.
+        if dataset_moved and DATASET_DIR.exists():
+            shutil.rmtree(DATASET_DIR)
+
+        if previous_dataset_backed_up and backup_dir.exists():
+            backup_dir.replace(DATASET_DIR)
+
+        raise
+
+    except Exception as e:
+        # Restore the old dataset if training failed.
+        if dataset_moved and DATASET_DIR.exists():
+            shutil.rmtree(DATASET_DIR)
+
+        if previous_dataset_backed_up and backup_dir.exists():
+            backup_dir.replace(DATASET_DIR)
+
         raise HTTPException(
-            400,
-            "The uploaded file is not a valid ZIP archive."
+            status_code=500,
+            detail=f"Training failed: {str(e)}"
         )
 
-    # Support real/ and fake/ folders at the ZIP root,
-    # or inside one enclosing folder.
+    finally:
+        await file.close()
 
-    candidates = [DATASET_DIR] + [
-        p for p in DATASET_DIR.iterdir() if p.is_dir()
-    ]
+        if upload_path.exists():
+            upload_path.unlink()
 
-    dataset_root = next(
-        (
-            p for p in candidates
-            if (p / "real").is_dir()
-            and (p / "fake").is_dir()
-        ),
-        None
-    )
+        if candidate_dir.exists():
+            shutil.rmtree(candidate_dir)
 
-    if dataset_root is None:
-        raise HTTPException(
-            400,
-            "ZIP must contain real/ and fake/ folders."
-        )
-
-    try:
-
-        # Run the existing training function.
-        result = train_from_folders(str(dataset_root))
-
-        # Save the latest training evaluation.
-        with METRICS_PATH.open("w", encoding="utf-8") as file:
-            json.dump(result, file, indent=4)
-
-        print("\nTraining metrics saved:", METRICS_PATH)
-
-        return result
-
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
 
 
 # --------------------------------
-# 6. Predict audio
+# 7. Predict audio
 # --------------------------------
 
 @app.post("/api/predict")
 async def predict(file: UploadFile = File(...)):
 
-    suffix = Path(file.filename or "audio.wav").suffix.lower()
-
-    if suffix not in ALLOWED_AUDIO:
+    if not file.filename:
         raise HTTPException(
-            400,
-            "For this first version, upload WAV, FLAC or OGG audio."
+            status_code=400,
+            detail="Please select an audio file."
+        )
+
+    extension = Path(file.filename).suffix.lower()
+
+    if extension not in ALLOWED_AUDIO_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Only WAV, FLAC and OGG files are supported."
         )
 
     temp_path = None
@@ -194,24 +408,56 @@ async def predict(file: UploadFile = File(...)):
 
         with NamedTemporaryFile(
             delete=False,
-            suffix=suffix
-        ) as temp:
+            suffix=extension
+        ) as temp_file:
 
-            shutil.copyfileobj(file.file, temp)
-            temp_path = temp.name
+            temp_path = Path(temp_file.name)
 
-        return predict_audio(temp_path)
+            uploaded_size = 0
 
-    except FileNotFoundError as exc:
-        raise HTTPException(409, str(exc))
+            while True:
+                chunk = await file.read(1024 * 1024)
 
-    except Exception as exc:
+                if not chunk:
+                    break
+
+                uploaded_size += len(chunk)
+
+                if uploaded_size > MAX_UPLOAD_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Audio upload exceeds the 500 MB limit."
+                    )
+
+                temp_file.write(chunk)
+
+        if uploaded_size == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded audio file is empty."
+            )
+
+        result = predict_audio(temp_path)
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except FileNotFoundError:
         raise HTTPException(
-            400,
-            f"Could not analyze audio: {exc}"
+            status_code=400,
+            detail="Model not found. Please train the model first."
+        )
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Prediction failed: {str(e)}"
         )
 
     finally:
+        await file.close()
 
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+        if temp_path and temp_path.exists():
+            temp_path.unlink()

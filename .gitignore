@@ -33,3 +33,21 @@ frontend/dist/
 .vscode/
 .DS_Store
 Thumbs.db
+# Experimental models
+backend/*.joblib
+
+# Downloaded archives and test audio
+backend/*.zip
+backend/*.wav
+backend/*.flac
+backend/*.ogg
+
+# Generated evaluation reports
+backend/*.csv
+
+# Experimental output folders
+backend/ablation_results/
+backend/domain_shift_plots/
+backend/lfcc_distribution_plots/
+# Runtime data and uploads
+backend/data/

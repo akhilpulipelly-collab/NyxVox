@@ -4,7 +4,6 @@ import {
   Activity,
   AudioLines,
   BrainCircuit,
-  CheckCircle2,
   CircleAlert,
   Database,
   FileAudio,
@@ -20,7 +19,7 @@ import {
 
 const API = 'http://127.0.0.1:8000'
 
-const fmt = n => `${Number(n || 0).toFixed(2)}%`
+const fmt = n => `${Number(n ?? 0).toFixed(2)}%`
 
 export default function App() {
   const [page, setPage] = useState('overview')
@@ -41,32 +40,43 @@ export default function App() {
   // Check backend health
   async function refreshHealth() {
     try {
-      const r = await fetch(`${API}/api/health`)
-      setHealth(await r.json())
-    } catch {
+      const response = await fetch(`${API}/api/health`)
+
+      if (!response.ok) {
+        throw new Error('Health check failed')
+      }
+
+      setHealth(await response.json())
+    } catch (err) {
+      console.error('Health check error:', err)
       setHealth({ status: 'offline', model_ready: false })
     }
   }
 
   // Retrieve previously saved training metrics
-async function refreshMetrics() {
-  try {
-    const response = await fetch(`${API}/api/training-metrics`)
+  async function refreshMetrics() {
+    try {
+      const response = await fetch(`${API}/api/training-metrics`)
 
-    if (!response.ok) {
-      throw new Error('Could not retrieve training metrics')
+      if (!response.ok) {
+        throw new Error('Could not retrieve training metrics')
+      }
+
+      const data = await response.json()
+
+      // Backend returns { available: true, metrics: {...} }
+      setMetrics(data.available && data.metrics ? data.metrics : null)
+
+    } catch (err) {
+      console.error('Metrics loading error:', err)
+      setMetrics(null)
     }
-
-    const data = await response.json()
-    setMetrics(data)
-  } catch (err) {
-    console.error('Metrics loading error:', err)
   }
-}
+
   useEffect(() => {
-  refreshHealth()
-  refreshMetrics()
-}, [])
+    refreshHealth()
+    refreshMetrics()
+  }, [])
 
   // Upload dataset and train model
   async function uploadDataset(e) {
@@ -92,9 +102,12 @@ async function refreshMetrics() {
         throw new Error(data.detail || 'Training failed')
       }
 
-      setMetrics(data)
+      // Training endpoint returns { message, metrics }
+      setMetrics(data.metrics ?? null)
       setMessage('Model training completed.')
+
       await refreshHealth()
+
     } catch (err) {
       setMessage(err.message)
     } finally {
@@ -128,6 +141,7 @@ async function refreshMetrics() {
 
       setResult(data)
       setMessage('Analysis completed.')
+
     } catch (err) {
       setMessage(err.message)
     } finally {
@@ -183,6 +197,7 @@ async function refreshMetrics() {
           })
 
           setMessage('Recording completed. You can now analyze it.')
+
         } catch (err) {
           setMessage('Could not process recording: ' + err.message)
         } finally {
@@ -194,7 +209,9 @@ async function refreshMetrics() {
       recorder.current.start()
       setRecording(true)
       setMessage('Recording… speak clearly, then stop.')
-    } catch {
+
+    } catch (err) {
+      console.error('Microphone error:', err)
       setMessage(
         'Microphone permission was denied or no microphone is available.'
       )
@@ -259,6 +276,7 @@ async function refreshMetrics() {
       }
 
       return new Blob([wavBuffer], { type: 'audio/wav' })
+
     } finally {
       await ctx.close()
     }
@@ -442,11 +460,15 @@ async function refreshMetrics() {
                   <Database size={19} />
                 </div>
 
-                <h3>{metrics ? metrics.samples.toLocaleString() : '—'}</h3>
+                <h3>
+                  {metrics?.samples != null
+                    ? Number(metrics.samples).toLocaleString()
+                    : '—'}
+                </h3>
 
                 <p>
                   {metrics
-                    ? `${metrics.train_samples.toLocaleString()} training · ${metrics.test_samples.toLocaleString()} testing`
+                    ? `${Number(metrics.train_samples ?? 0).toLocaleString()} training · ${Number(metrics.test_samples ?? 0).toLocaleString()} testing`
                     : 'Train a dataset to view sample information.'}
                 </p>
               </div>
@@ -716,7 +738,7 @@ async function refreshMetrics() {
 
                   <button
                     className="primary"
-                    disabled={predicting || !health?.model_ready}
+                    disabled={predicting || !health?.model_ready || !recordedFile}
                     onClick={() => analyze(recordedFile)}
                   >
                     {predicting ? 'Analyzing…' : 'Analyze recording'}
@@ -773,7 +795,7 @@ async function refreshMetrics() {
                   type="file"
                   accept=".wav,.flac,.ogg,audio/wav,audio/flac,audio/ogg"
                   onChange={e => analyze(e.target.files?.[0])}
-                  disabled={predicting}
+                  disabled={predicting || !health?.model_ready}
                 />
               </label>
 
@@ -921,6 +943,8 @@ function Result({ result }) {
 
 // MODEL EVALUATION METRICS
 function Metrics({ metrics: m }) {
+  if (!m) return null
+
   return (
     <div className="metrics-wrap">
       <div className="section-heading">
@@ -968,8 +992,9 @@ function Metrics({ metrics: m }) {
         <p className="fine-print">{m.note}</p>
 
         <p className="muted">
-          Samples: {m.samples} total · {m.train_samples} training ·
-          {' '}{m.test_samples} testing
+          Samples: {Number(m.samples ?? 0).toLocaleString()} total ·
+          {' '}{Number(m.train_samples ?? 0).toLocaleString()} training ·
+          {' '}{Number(m.test_samples ?? 0).toLocaleString()} testing
         </p>
       </div>
     </div>
