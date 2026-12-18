@@ -47,7 +47,7 @@ The platform provides an interactive web application where users can upload audi
 
 ### 1. Overview Dashboard
 
-The main dashboard displays the application status, model availability, training information, and latest prediction.
+The main dashboard displays application status, model availability, training information, and the latest prediction.
 
 ![NyxVox Overview](screenshots/overview.webp)
 
@@ -98,7 +98,6 @@ NyxVox consists of a React frontend, FastAPI backend, audio-processing pipeline,
 ```mermaid
 flowchart TD
     A["User"] --> B["React Frontend"]
-
     B --> C["FastAPI Backend"]
 
     C --> D["Audio Upload / Recording"]
@@ -106,7 +105,6 @@ flowchart TD
     E --> F["Feature Extraction<br/>46 Audio Features"]
 
     F --> G["Random Forest Model"]
-
     G --> H["REAL / FAKE Prediction"]
     H --> I["Confidence Scores"]
 
@@ -228,7 +226,8 @@ NyxVox/
 ├── backend/
 │   ├── main.py
 │   ├── ml.py
-│   ├── model.joblib
+│   ├── requirements.txt
+│   ├── model.joblib          # Generated locally after training
 │   └── ...
 │
 ├── frontend/
@@ -258,7 +257,7 @@ NyxVox/
 
 ### Prerequisites
 
-- Python with compatible versions of the required ML dependencies.
+- Python with versions compatible with the listed dependencies.
 - Node.js and npm.
 - Git.
 
@@ -290,10 +289,10 @@ Activate it on Windows:
 venv\Scripts\activate
 ```
 
-Install the required dependencies:
+Install the backend dependencies:
 
 ```bash
-pip install fastapi uvicorn python-multipart numpy librosa scikit-learn joblib soundfile
+pip install -r requirements.txt
 ```
 
 Start the backend server:
@@ -318,7 +317,7 @@ Open a separate terminal and navigate to the frontend directory:
 cd frontend
 ```
 
-Install dependencies:
+Install frontend dependencies:
 
 ```bash
 npm install
